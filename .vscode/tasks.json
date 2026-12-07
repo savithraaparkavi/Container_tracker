@@ -1,0 +1,42 @@
+{
+	"version": "2.0.0",
+	"tasks": [
+		{
+			"label": "Frontend: Vite dev server",
+			"type": "process",
+			"command": "${env:LOCALAPPDATA}\\Programs\\nodejs\\node.exe",
+			"args": [
+				"${workspaceFolder}\\frontend\\node_modules\\vite\\bin\\vite.js",
+				"${workspaceFolder}\\frontend",
+				"--host",
+				"127.0.0.1"
+			],
+			"isBackground": true,
+			"problemMatcher": [],
+			"group": {
+				"kind": "build",
+				"isDefault": true
+			}
+		},
+		{
+			"label": "Backend: FastAPI dev server",
+			"type": "process",
+			"command": "${workspaceFolder}\\backend\\.venv\\Scripts\\python.exe",
+			"args": [
+				"-m",
+				"uvicorn",
+				"app.main:app",
+				"--reload",
+				"--app-dir",
+				"${workspaceFolder}\\backend",
+				"--host",
+				"127.0.0.1",
+				"--port",
+				"8000"
+			],
+			"isBackground": true,
+			"problemMatcher": [],
+			"group": "build"
+		}
+	]
+}

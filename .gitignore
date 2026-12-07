@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.env
+
+# JavaScript
+node_modules/
+frontend/dist/
+
+# Local data and tooling
+*.sqlite3
+*.db
+.playwright/
+playwright-report/
+test-results/
+.pytest_cache/
+.coverage
+
+# Additional local environments and caches
+backend/.venv/
+.vite/
+**/.vite/
