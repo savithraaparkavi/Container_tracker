@@ -1,11 +1,18 @@
+import asyncio
+from urllib.parse import parse_qs
+
+import httpx
 import pytest
 
+from app.carriers import evergreen as evergreen_module
 from app.carriers.errors import (
+    CarrierAccessRestrictedError,
     CarrierLayoutChangedError,
     CarrierNoShipmentError,
+    CarrierUnavailableError,
     CarrierVerificationRequiredError,
 )
-from app.carriers.evergreen import parse_tracking_response
+from app.carriers.evergreen import EvergreenAdapter, TRACKING_URL, parse_tracking_response
 
 
 def test_parse_tracking_result_from_carrier_page() -> None:
@@ -65,3 +72,210 @@ def test_verification_challenge_is_not_bypassed() -> None:
 def test_unrecognized_carrier_page_is_reported() -> None:
     with pytest.raises(CarrierLayoutChangedError):
         parse_tracking_response("EISU1234560", "<html><body>Unknown page</body></html>")
+
+
+_FORM_HTML = """
+<html><body>
+  <form name="frmCargo">
+    <input type="hidden" name="fixtureToken" value="token-123">
+    <input type="hidden" name="language" value="en">
+  </form>
+</body></html>
+"""
+
+_RESULT_HTML = """
+<html><body>
+  <p>Container No. EISU1234560</p>
+  <table><tr><th>Current Status</th><td>Vessel Departed</td></tr></table>
+</body></html>
+"""
+
+
+def _install_mock_transport(
+    monkeypatch: pytest.MonkeyPatch,
+    handler: object,
+) -> None:
+    original_async_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        evergreen_module.httpx,
+        "AsyncClient",
+        lambda *args, **kwargs: original_async_client(
+            *args,
+            transport=httpx.MockTransport(handler),
+            **kwargs,
+        ),
+    )
+
+
+def test_track_gets_form_then_posts_hidden_fields_and_container_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        html = _FORM_HTML if request.method == "GET" else _RESULT_HTML
+        return httpx.Response(200, text=html, request=request)
+
+    _install_mock_transport(monkeypatch, handler)
+
+    result = asyncio.run(EvergreenAdapter().track("EISU1234560"))
+
+    assert [request.method for request in requests] == ["GET", "POST"]
+    assert all(str(request.url) == TRACKING_URL for request in requests)
+    assert requests[1].headers["referer"] == TRACKING_URL
+    payload = parse_qs(requests[1].content.decode())
+    assert payload["fixtureToken"] == ["token-123"]
+    assert payload["language"] == ["en"]
+    assert payload["NO"] == ["EISU1234560"]
+    assert payload["CNTR"] == ["EISU1234560"]
+    assert result.container_id == "EISU1234560"
+    assert result.tracking_status == "Vessel Departed"
+    assert result.verification_status == "verified"
+
+
+@pytest.mark.parametrize(
+    ("failing_method", "failure_type"),
+    [
+        ("GET", httpx.ReadTimeout),
+        ("POST", httpx.ReadTimeout),
+        ("GET", httpx.ConnectError),
+        ("POST", httpx.ConnectError),
+    ],
+)
+def test_track_maps_timeouts_and_connection_errors_to_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+    failing_method: str,
+    failure_type: type[Exception],
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == failing_method:
+            if failure_type is httpx.ReadTimeout:
+                raise httpx.ReadTimeout("mock timeout", request=request)
+            raise httpx.ConnectError("mock connection failure", request=request)
+        return httpx.Response(200, text=_FORM_HTML, request=request)
+
+    _install_mock_transport(monkeypatch, handler)
+
+    with pytest.raises(CarrierUnavailableError):
+        asyncio.run(EvergreenAdapter().track("EISU1234560"))
+
+
+@pytest.mark.parametrize(
+    ("status_code", "error_type"),
+    [
+        (403, CarrierAccessRestrictedError),
+        (404, CarrierUnavailableError),
+        (429, CarrierAccessRestrictedError),
+        (500, CarrierUnavailableError),
+    ],
+)
+def test_track_maps_http_statuses(
+    monkeypatch: pytest.MonkeyPatch,
+    status_code: int,
+    error_type: type[Exception],
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(status_code, request=request)
+
+    _install_mock_transport(monkeypatch, handler)
+
+    with pytest.raises(error_type):
+        asyncio.run(EvergreenAdapter().track("EISU1234560"))
+
+
+@pytest.mark.parametrize(
+    "target_url",
+    [
+        "http://ct.shipmentlink.com/servlet/TDB1_CargoTracking.do",
+        "https://other.example/servlet/TDB1_CargoTracking.do",
+        "https://ct.shipmentlink.com:8443/servlet/TDB1_CargoTracking.do",
+    ],
+)
+def test_track_rejects_unapproved_tracking_urls(
+    monkeypatch: pytest.MonkeyPatch,
+    target_url: str,
+) -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, text=_FORM_HTML, request=request)
+
+    _install_mock_transport(monkeypatch, handler)
+
+    with pytest.raises(CarrierAccessRestrictedError):
+        asyncio.run(EvergreenAdapter().track("EISU1234560", target_url))
+
+    assert requests == []
+
+
+def test_track_rejects_redirects_without_following_them(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(
+            302,
+            headers={"Location": "https://other.example/track"},
+            request=request,
+        )
+
+    _install_mock_transport(monkeypatch, handler)
+
+    with pytest.raises(CarrierAccessRestrictedError):
+        asyncio.run(EvergreenAdapter().track("EISU1234560"))
+
+    assert [request.method for request in requests] == ["GET"]
+
+
+@pytest.mark.parametrize(
+    "response_url",
+    [
+        "https://other.example/track",
+        "http://ct.shipmentlink.com/track",
+        "https://ct.shipmentlink.com:8443/track",
+    ],
+)
+def test_check_response_rejects_unapproved_response_urls(response_url: str) -> None:
+    response = httpx.Response(200, request=httpx.Request("GET", response_url))
+    with pytest.raises(CarrierAccessRestrictedError):
+        evergreen_module._check_response(response)
+
+
+
+def test_track_reports_missing_form_without_posting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, text="<html><body>Unexpected page</body></html>", request=request)
+
+    _install_mock_transport(monkeypatch, handler)
+
+    with pytest.raises(CarrierLayoutChangedError):
+        asyncio.run(EvergreenAdapter().track("EISU1234560"))
+
+    assert [request.method for request in requests] == ["GET"]
+
+
+def test_track_rejects_unexpected_post_html_without_weakening_identity_check(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(200, text=_FORM_HTML, request=request)
+        return httpx.Response(
+            200,
+            text=_RESULT_HTML.replace("EISU1234560", "ABCU1234560"),
+            request=request,
+        )
+
+    _install_mock_transport(monkeypatch, handler)
+
+    with pytest.raises(CarrierLayoutChangedError):
+        asyncio.run(EvergreenAdapter().track("EISU1234560"))

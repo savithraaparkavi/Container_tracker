@@ -225,12 +225,19 @@ class EvergreenAdapter(CarrierAdapter):
         tracking_url: str | None = None,
     ) -> TrackingResult:
         target_url = tracking_url or self.tracking_url
-        parsed_url = urlparse(target_url)
+        try:
+            parsed_url = urlparse(target_url)
+            port = parsed_url.port
+        except ValueError as error:
+            raise CarrierAccessRestrictedError(
+                "Evergreen tracking must use its approved official tracking URL."
+            ) from error
         if (
             parsed_url.scheme != "https"
             or parsed_url.hostname != _TRACKING_HOST
             or parsed_url.username is not None
             or parsed_url.password is not None
+            or port not in (None, 443)
         ):
             raise CarrierAccessRestrictedError(
                 "Evergreen tracking must use its approved official tracking URL."
@@ -290,7 +297,20 @@ class EvergreenAdapter(CarrierAdapter):
 
 
 def _check_response(response: httpx.Response) -> None:
-    if urlparse(str(response.url)).hostname != _TRACKING_HOST:
+    try:
+        parsed_url = urlparse(str(response.url))
+        port = parsed_url.port
+    except ValueError as error:
+        raise CarrierAccessRestrictedError(
+            "Evergreen redirected tracking to an unapproved website."
+        ) from error
+    if (
+        parsed_url.scheme != "https"
+        or parsed_url.hostname != _TRACKING_HOST
+        or parsed_url.username is not None
+        or parsed_url.password is not None
+        or port not in (None, 443)
+    ):
         raise CarrierAccessRestrictedError(
             "Evergreen redirected tracking to an unapproved website."
         )
